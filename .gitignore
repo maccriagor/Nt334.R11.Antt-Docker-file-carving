@@ -1,0 +1,9 @@
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+
+# Output folders, logs, disk images, and maps
+recovered_logs/
+*.log
+*.img
+*.json
