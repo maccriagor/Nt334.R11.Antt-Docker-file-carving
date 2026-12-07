@@ -8,6 +8,13 @@ reassembler.py - Reassembly of fragmented data blocks (paper section 3.4, Algori
                         pass another generator to Reassembler(phase4_pairs=...) to speed phase 4 up.
 * Reassembler         : loop of 4 phases, thresholds tau1..tau4, conflict solving by voting per group.
 
+Fast mode (Reassembler(fast_mode=True), the default) applies four optimisations; fast_mode=False reproduces the
+original baseline behaviour exactly:
+  a) boundary-window fb/sb statistics in SOCCalculator (last / first 50 lines only, cached per block),
+  b) no duplicate tokenisation in build_evidence(),
+  c) fast_phase3_pairs(): candidates bucketed by block attributes and pruned by timestamp order,
+  d) fast_phase4_pairs(): same pruning for structured pairs + cheap seam gate for unstructured blocks.
+
 Notes on undefined smoothness values: a component is "not applicable" (None) when the combination
 creates no object of that kind (e.g. a cut inside the footer creates no new word) or when the block
 holds no statistics of that kind. The paper sets the WS/SS of "no new word/sentence" to 0; this is kept
@@ -17,14 +24,20 @@ smoothness (new adjacency between two log lines) exists; the other components ar
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-from functools import lru_cache
+from bisect import bisect_left
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from typing import Callable, Iterable, Iterator, Optional
 
 from indexer import (ContentIndex, IndexParams, build_block_index, sentence_spans, tokenize)
 from scanner import (HEADER, LINE_RE, DataBlock, Discriminator, Junction, first_unescaped_quote, ts_key)
 
 TAU = (0.16, 0.30, 0.38, 0.38)          # tau_1 .. tau_4 from the paper
+
+FB_SB_WINDOW = 50                       # fast mode: lines indexed at the boundary of fb (tail) / sb (head)
+SEAM_TOKENS = 6                         # fast phase 4: tokens looked at on each side of a seam
+SEAM_BYTES = 512                        # fast phase 4: bytes of the boundary line that are tokenised
+SEAM_JOIN_CHECK = True                  # fast phase 4: also accept a seam whose joined boundary word is known
 
 
 # --------------------------------------------------------------------------------------
@@ -96,7 +109,9 @@ def _new_and_pairs(ci, li, ri, cut, n, ol, orr, pay, cap):
     return new, pairs
 
 
-def build_evidence(a: DataBlock, b: DataBlock, jn: Junction, max_words: int) -> Evidence:
+def build_evidence(a: DataBlock, b: DataBlock, jn: Junction, max_words: int,
+                   reuse_tokens: bool = False) -> Evidence:
+    """reuse_tokens=True (fast mode): sentence spans of the two parts reuse the already tokenised tl / tr."""
     ev = Evidence()
     if jn.kind == 'boundary':
         if a.lines and b.lines:
@@ -140,7 +155,10 @@ def build_evidence(a: DataBlock, b: DataBlock, jn: Junction, max_words: int) -> 
         ev.words.append((t.text, t.text[:rel], t.text[rel:]))
     ev.word_pairs = pairs
 
-    sc, sl, sr = sentence_spans(tc), sentence_spans(tokenize(text[:cut])), sentence_spans(tokenize(text[cut:]))
+    if reuse_tokens:
+        sc, sl, sr = sentence_spans(tc), sentence_spans(tl), sentence_spans(tr)
+    else:
+        sc, sl, sr = sentence_spans(tc), sentence_spans(tokenize(text[:cut])), sentence_spans(tokenize(text[cut:]))
     new, pairs = _new_and_pairs(sc, sl, sr, cut, n, ol, orr, lambda x: x.words, 2)
     ev.sents = [sc[i].words for i in new]
     ev.sent_pairs = pairs
@@ -198,10 +216,12 @@ class SOCCalculator:
     """Computes the 18 smoothnesses of a combination. Statistics scopes: all identified blocks (all),
     the first block (fb) and the second block (sb) of the combination."""
 
-    def __init__(self, index_all: ContentIndex, params: Optional[IndexParams] = None):
+    def __init__(self, index_all: ContentIndex, params: Optional[IndexParams] = None,
+                 fast_mode: bool = False):
         self.index_all = index_all
         self.params = params or IndexParams()
-        self._block_idx: dict = {}
+        self.fast_mode = fast_mode
+        self._block_idx: dict = {}            # uid -> full index; (uid, 'tail') / (uid, 'head') -> window index
         self.computations = 0
 
     def block_index(self, blk: DataBlock) -> ContentIndex:
@@ -210,15 +230,45 @@ class SOCCalculator:
             idx = self._block_idx[blk.uid] = build_block_index(blk, self.params)
         return idx
 
+    def block_index_tail(self, blk: DataBlock, window: int = FB_SB_WINDOW) -> ContentIndex:
+        """Index of the last `window` lines only (statistics scope of the first block, fb)."""
+        key = (blk.uid, 'tail')
+        idx = self._block_idx.get(key)
+        if idx is None:
+            if len(blk.lines) <= window:                  # nothing to cut: share the full-block index
+                idx = self.block_index(blk)
+            else:
+                idx = build_block_index(replace(blk, lines=blk.lines[-window:]), self.params)
+            self._block_idx[key] = idx
+        return idx
+
+    def block_index_head(self, blk: DataBlock, window: int = FB_SB_WINDOW) -> ContentIndex:
+        """Index of the first `window` lines only (statistics scope of the second block, sb)."""
+        key = (blk.uid, 'head')
+        idx = self._block_idx.get(key)
+        if idx is None:
+            if len(blk.lines) <= window:
+                idx = self.block_index(blk)
+            else:
+                idx = build_block_index(replace(blk, lines=blk.lines[:window]), self.params)
+            self._block_idx[key] = idx
+        return idx
+
     def forget(self, uid: int) -> None:
         self._block_idx.pop(uid, None)
+        self._block_idx.pop((uid, 'tail'), None)
+        self._block_idx.pop((uid, 'head'), None)
 
     def compute(self, a: DataBlock, b: DataBlock, jn: Junction) -> SOC:
         self.computations += 1
-        ev = build_evidence(a, b, jn, self.params.max_words)
+        ev = build_evidence(a, b, jn, self.params.max_words, reuse_tokens=self.fast_mode)
         s_all = _score(ev, self.index_all)
-        s_fb = _score(ev, self.block_index(a))
-        s_sb = _score(ev, self.block_index(b))
+        if self.fast_mode:
+            s_fb = _score(ev, self.block_index_tail(a))
+            s_sb = _score(ev, self.block_index_head(b))
+        else:
+            s_fb = _score(ev, self.block_index(a))
+            s_sb = _score(ev, self.block_index(b))
         # order inside each set: X_all, NX_all, X_fb, NX_fb, X_sb, NX_sb  (X in word, sentence, message)
         def group(i):
             return (s_all[i], s_all[i + 1], s_fb[i], s_fb[i + 1], s_sb[i], s_sb[i + 1])
@@ -322,6 +372,152 @@ def phase4_pairs(blocks: list) -> Iterator:
                 yield a, b
 
 
+_BASELINE_PHASE3 = phase3_pairs
+_BASELINE_PHASE4 = phase4_pairs
+
+
+# --------------------------------------------------------------------------------------
+# Fast candidate generators (fast_mode=True)
+# --------------------------------------------------------------------------------------
+def _attrs_key(b: DataBlock):
+    """Hashable bucket key of the block attributes (None when the block has none)."""
+    v = getattr(b, 'attrs', None)
+    if isinstance(v, dict):
+        return tuple(sorted((repr(k), repr(x)) for k, x in v.items()))
+    try:
+        hash(v)
+        return v
+    except TypeError:
+        return repr(v)
+
+
+def _ts_pair(b: DataBlock) -> Optional[tuple]:
+    """(ts_key(t_first), ts_key(t_last)) or None when the block has no usable timestamps."""
+    if getattr(b, 'has_timestamp', False) and b.t_first is not None and b.t_last is not None:
+        return ts_key(b.t_first), ts_key(b.t_last)
+    return None
+
+
+class _AttrTimeIndex:
+    """Blocks of one list bucketed by attributes. query(a) returns, in the original list order, the blocks
+    b != a with the same attributes and, if both have timestamps, ts_key(a.t_last) <= ts_key(b.t_first)."""
+
+    def __init__(self, blocks: list):
+        self._buckets: dict = {}
+        for pos, b in enumerate(blocks):
+            bk = self._buckets.setdefault(_attrs_key(b), ([], []))     # (timed, untimed)
+            tp = _ts_pair(b)
+            if tp is None:
+                bk[1].append((pos, b))
+            else:
+                bk[0].append((tp[0], pos, b))
+        self._sorted: dict = {}
+        for k, (timed, untimed) in self._buckets.items():
+            timed.sort(key=lambda t: (t[0], t[1]))
+            self._sorted[k] = [t[0] for t in timed]
+
+    def query(self, a: DataBlock) -> list:
+        k = _attrs_key(a)
+        bk = self._buckets.get(k)
+        if bk is None:
+            return []
+        timed, untimed = bk
+        tp = _ts_pair(a)
+        if tp is None:
+            cand = [(p, b) for _, p, b in timed] + untimed
+        else:
+            i = bisect_left(self._sorted[k], tp[1])                  # first t_first >= a.t_last
+            cand = [(p, b) for _, p, b in timed[i:]] + untimed
+        cand.sort(key=lambda t: t[0])                                # same order as the baseline generator
+        return [b for _, b in cand if b is not a]
+
+
+def fast_phase3_pairs(blocks: list) -> Iterator:
+    """Phase 3, bucketed: same pairs as phase3_pairs() restricted to equal attributes and, when both
+    blocks have timestamps, ts_key(a.t_last) <= ts_key(b.t_first). Candidate order is preserved."""
+    s = [b for b in blocks if b.structured]
+    by_start = {True: _AttrTimeIndex([b for b in s if b.p_start]),
+                False: _AttrTimeIndex([b for b in s if not b.p_start])}
+    for a in s:
+        for b in by_start[bool(a.p_end)].query(a):                   # bool(a.p_end) == bool(b.p_start)
+            yield a, b
+
+
+class _Seam:
+    __slots__ = ('known', 'edge')
+
+    def __init__(self, known: frozenset, edge: Optional[str]):
+        self.known = known              # non-separator boundary tokens present in index_all
+        self.edge = edge                # token touching the seam (last of a / first of b)
+
+
+def _is_sep(tok: str) -> bool:
+    return not any(c.isalnum() for c in tok)
+
+
+def _boundary_tokens(line: bytes, head: bool) -> list:
+    chunk = line[:SEAM_BYTES] if head else line[-SEAM_BYTES:]
+    toks = [t.text for t in tokenize(chunk.decode('utf-8', 'replace'))]
+    toks = [t for t in toks if not _is_sep(t)]
+    return toks[:SEAM_TOKENS] if head else toks[-SEAM_TOKENS:]
+
+
+def fast_phase4_pairs(blocks: list, index_all: Optional[ContentIndex] = None) -> Iterator:
+    """Phase 4, pruned. Structured/structured pairs: equal attributes + timestamp order (as phase 3).
+    Pairs involving an unstructured block (List_3) are yielded only if a.tail_end == b.head_offset or the
+    boundary tokens of a and b share a non-separator token known to index_all (SEAM_JOIN_CHECK additionally
+    accepts a split word: last token of a + first token of b is a known word). Without index_all the
+    seam test cannot run and no unstructured pair is pruned. Candidate order is preserved."""
+    st = [b for b in blocks if b.structured]
+    opens = [b for b in st if b.p_end]
+    closed = [b for b in st if not b.p_end]
+    tails = [b for b in st if b.p_start]
+    bounds = [b for b in st if not b.p_start]
+    us = [b for b in blocks if not b.structured]
+    tails_ix, bounds_ix = _AttrTimeIndex(tails), _AttrTimeIndex(bounds)
+
+    tail_cache: dict = {}
+    head_cache: dict = {}
+
+    def seam_tail(b: DataBlock) -> _Seam:
+        s = tail_cache.get(b.uid)
+        if s is None:
+            toks = _boundary_tokens(b.lines[-1], False) if b.lines else []
+            s = tail_cache[b.uid] = _Seam(frozenset(t for t in toks if index_all.fw(t) > 0),
+                                          toks[-1] if toks else None)
+        return s
+
+    def seam_head(b: DataBlock) -> _Seam:
+        s = head_cache.get(b.uid)
+        if s is None:
+            toks = _boundary_tokens(b.lines[0], True) if b.lines else []
+            s = head_cache[b.uid] = _Seam(frozenset(t for t in toks if index_all.fw(t) > 0),
+                                          toks[0] if toks else None)
+        return s
+
+    def gate(a: DataBlock, b: DataBlock) -> bool:
+        if a.tail_end == b.head_offset or index_all is None:
+            return True
+        ta, hb = seam_tail(a), seam_head(b)
+        if ta.known & hb.known:
+            return True
+        return bool(SEAM_JOIN_CHECK and ta.edge and hb.edge and index_all.fw(ta.edge + hb.edge) > 0)
+
+    for a in opens:
+        for b in tails_ix.query(a):
+            yield a, b
+        for b in us:
+            if gate(a, b):
+                yield a, b
+    for a in us:
+        for b in tails:
+            if gate(a, b):
+                yield a, b
+    for a in closed:
+        for b in bounds_ix.query(a):
+            yield a, b
+
+
 # --------------------------------------------------------------------------------------
 # Reassembler
 # --------------------------------------------------------------------------------------
@@ -348,12 +544,18 @@ class ReassemblyResult:
 class Reassembler:
     def __init__(self, blocks: Iterable, index_all: ContentIndex, params: Optional[IndexParams] = None,
                  taus: tuple = TAU, disc: Optional[Discriminator] = None,
-                 phase4_pairs: Callable = phase4_pairs, verbose: bool = False):
+                 phase4_pairs: Callable = phase4_pairs, verbose: bool = False, fast_mode: bool = True):
         self.blocks = {b.uid: b for b in blocks}
         self.disc = disc or Discriminator()
-        self.calc = SOCCalculator(index_all, params)
+        self.fast_mode = fast_mode
+        self.calc = SOCCalculator(index_all, params, fast_mode=fast_mode)
         self.taus = taus
-        self.generators = [phase1_pairs, phase2_pairs, phase3_pairs, phase4_pairs]
+        gen3: Callable = phase3_pairs
+        if fast_mode:
+            gen3 = fast_phase3_pairs
+            if phase4_pairs is _BASELINE_PHASE4:          # a custom phase-4 generator passed by the caller wins
+                phase4_pairs = partial(fast_phase4_pairs, index_all=index_all)
+        self.generators = [phase1_pairs, phase2_pairs, gen3, phase4_pairs]
         self.verbose = verbose
         self._cache: dict = {}
 
