@@ -26,6 +26,10 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Optional
 
+
+
+USE_FAST_KERNEL = True
+
 HEADER = b'{"log":"'
 MAX_LINE_LEN = 1 << 17          # sanity cap for a reassembled line (JSON escaping can expand data)
 MAX_CONTENT_BYTES = 16384       # docker default max message size (paper section 2)

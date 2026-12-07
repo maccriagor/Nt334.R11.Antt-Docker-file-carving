@@ -34,7 +34,7 @@ from scanner import (HEADER, LINE_RE, DataBlock, Discriminator, Junction, first_
 
 TAU = (0.16, 0.30, 0.38, 0.38)          # tau_1 .. tau_4 from the paper
 
-FB_SB_WINDOW = 50                       # fast mode: lines indexed at the boundary of fb (tail) / sb (head)
+FB_SB_WINDOW = 10                     # fast mode: lines indexed at the boundary of fb (tail) / sb (head)
 SEAM_TOKENS = 6                         # fast phase 4: tokens looked at on each side of a seam
 SEAM_BYTES = 512                        # fast phase 4: bytes of the boundary line that are tokenised
 SEAM_JOIN_CHECK = True                  # fast phase 4: also accept a seam whose joined boundary word is known

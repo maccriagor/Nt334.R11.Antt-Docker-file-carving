@@ -3,7 +3,7 @@
 main.py - json-file Docker log carver: scanner -> indexer -> reassembler -> evaluator.
 
 Example:
-    python3 main.py --image sample_disk.img --output out --ground-truth ground_truth.log
+    python3 main.py --image sample_disk.img --mode fast --output out --ground-truth ground_truth.log
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ def main(argv=None) -> int:
     ap.add_argument('--image', required=True, help='path of the disk image (.img)')
     ap.add_argument('--step-size', type=int, default=512, choices=(512, 1024, 2048, 4096),
                     help='scanning step size in bytes (default 512)')
+    ap.add_argument('--mode', choices=('baseline', 'fast'), default='fast',
+                    help='execution mode: baseline (original paper) or fast (C kernel + pruned reassembly)')
     ap.add_argument('--output', default='output', help='directory for the recovered log')
     ap.add_argument('--ground-truth', default=None, help='ground_truth.log, enables the evaluation')
     ap.add_argument('--tau', type=float, nargs=4, metavar=('T1', 'T2', 'T3', 'T4'), default=list(reassembler.TAU),
@@ -37,11 +39,15 @@ def main(argv=None) -> int:
     if args.ground_truth and not os.path.isfile(args.ground_truth):
         print(f"error: ground truth not found: {args.ground_truth}", file=sys.stderr)
         return 2
+
+    fast_mode = (args.mode == 'fast')
+    indexer.USE_FAST_KERNEL = fast_mode
+
     timings: dict = {}
     t_all = time.perf_counter()
 
     # 1. scanner
-    print(f"[1/4] Scanning {args.image} (step {args.step_size} B) ...")
+    print(f"[1/4] Scanning {args.image} (step {args.step_size} B, mode={args.mode}) ...")
     scan = scanner.scan_image(args.image, args.step_size)
     timings['scanner'] = scan.stats['seconds']
     s = scan.stats
@@ -56,7 +62,14 @@ def main(argv=None) -> int:
 
     # 3. reassembler
     print("[3/4] Reassembling blocks (4 phases) ...")
-    ra = reassembler.Reassembler(scan.all_blocks(), index, params, taus=tuple(args.tau), verbose=args.verbose)
+    ra = reassembler.Reassembler(
+        scan.all_blocks(),
+        index,
+        params,
+        taus=tuple(args.tau),
+        verbose=args.verbose,
+        fast_mode=fast_mode,
+    )
     result = ra.run()
     timings['reassembler'] = result.seconds
     for ph in result.phases:
@@ -85,7 +98,7 @@ def main(argv=None) -> int:
         print(f"  phase {ph.phase}: tau={ph.tau:<4} rounds={ph.rounds:<3} merges={ph.merges:<6} "
               f"SOC computations={ph.soc_computations:<8} blocks {ph.blocks_in} -> {ph.blocks_out}")
 
-    report = {'scan': scan.stats, 'timings': timings,
+    report = {'mode': args.mode, 'scan': scan.stats, 'timings': timings,
               'phases': [vars(p) for p in result.phases],
               'evaluation': None if res is None else {'TP': res.tp, 'FP': res.fp, 'FN': res.fn,
                                                       'PR': res.pr, 'RR': res.rr}}
