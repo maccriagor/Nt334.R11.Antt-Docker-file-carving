@@ -6,8 +6,8 @@ fast_kernel.py - ctypes front-end of fast_dist.c (word-level Levenshtein distanc
       gcc -O3 -shared -fPIC -o fast_dist.so fast_dist.c
   If loading/compiling fails, a pure-Python 1-D rolling-row implementation is used instead, so callers
   never have to care (check `backend()` to see which one is active).
-* Keeps one global vocabulary  token(str) -> int32 id  shared by every call, so a token sequence is
-  converted to an int32 array only once per call and compared as integers in C.
+* Keeps one global vocabulary  token(str) -> int32 id  and caches encoded C buffers per tuple so
+  repeated distance comparisons pass raw int32 pointers directly into C.
 * Public API:
       fast_word_distance(seq_a, seq_b) -> int            (lru_cache'd; arguments must be hashable tuples)
       batch_word_distances(query, targets) -> list[int]  (one C call for all targets)
@@ -22,14 +22,16 @@ import subprocess
 from array import array
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 _HERE = Path(__file__).resolve().parent
 _SO_PATH = _HERE / 'fast_dist.so'
 _C_PATH = _HERE / 'fast_dist.c'
 _BUILD_CMD = ['gcc', '-O3', '-shared', '-fPIC', '-o', str(_SO_PATH), str(_C_PATH)]
 
-_VOCAB: dict[str, int] = {}                 # token text -> int32 id (global, grows monotonically)
+_INT32_PTR = ctypes.POINTER(ctypes.c_int32)
+_VOCAB: dict[str, int] = {}                                 # token text -> int32 id (grows monotonically)
+_SEQ_CACHE: dict[tuple[str, ...], tuple[array, Any, int]] = {}  # tuple -> (array_keeper, c_int32_ptr, length)
 
 
 # --------------------------------------------------------------------------------------
@@ -80,6 +82,29 @@ def backend() -> str:
 # --------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------
+def _encode_seq(seq: tuple[str, ...]) -> tuple[array, Any, int]:
+    cached = _SEQ_CACHE.get(seq)
+    if cached is not None:
+        return cached
+    vocab = _VOCAB
+    get_id = vocab.get
+    n_vocab = len(vocab)
+    ids = array('i')
+    append = ids.append
+    for w in seq:
+        wid = get_id(w)
+        if wid is None:
+            wid = n_vocab
+            vocab[w] = wid
+            n_vocab += 1
+        append(wid)
+    n = len(ids)
+    ptr = ctypes.cast(ids.buffer_info()[0], _INT32_PTR) if n else ctypes.cast(0, _INT32_PTR)
+    entry = (ids, ptr, n)          # keep `ids` alive in tuple so GC never frees the buffer
+    _SEQ_CACHE[seq] = entry
+    return entry
+
+
 def _ids(seq: Iterable[str]) -> array:
     vocab = _VOCAB
     out = array('i')
@@ -128,7 +153,6 @@ def _py_distance(a: Sequence, b: Sequence) -> int:
 # --------------------------------------------------------------------------------------
 @lru_cache(maxsize=1 << 18)
 def fast_word_distance(seq_a: tuple[str, ...], seq_b: tuple[str, ...]) -> int:
-    """Word-level Levenshtein distance between two token sequences (tuples of str)."""
     if seq_a == seq_b:
         return 0
     if not seq_a:
@@ -137,11 +161,9 @@ def fast_word_distance(seq_a: tuple[str, ...], seq_b: tuple[str, ...]) -> int:
         return len(seq_a)
     if _LIB is None:
         return _py_distance(seq_a, seq_b)
-    ia, ib = _ids(seq_a), _ids(seq_b)
-    d = _LIB.word_levenshtein(_ptr(ia), len(ia), _ptr(ib), len(ib))
-    if d < 0:
-        raise MemoryError('fast_dist: allocation failed')
-    return d
+    _, ptr_a, len_a = _encode_seq(seq_a)
+    _, ptr_b, len_b = _encode_seq(seq_b)
+    return _LIB.word_levenshtein(ptr_a, len_a, ptr_b, len_b)
 
 
 def batch_word_distances(query: tuple[str, ...], targets: Sequence[tuple[str, ...]]) -> list[int]:
@@ -173,6 +195,7 @@ def batch_word_distances(query: tuple[str, ...], targets: Sequence[tuple[str, ..
 
 def clear_cache() -> None:
     fast_word_distance.cache_clear()
+    _SEQ_CACHE.clear()
 
 
 if __name__ == '__main__':
