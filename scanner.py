@@ -192,6 +192,10 @@ class DataBlock:
     t_last: Optional[bytes]          # last timestamp in the block
     spans: list = field(default_factory=list)       # [(offset, length), ...] physical pieces in order
     uid: int = field(default_factory=lambda: next(_uid))
+    # Set only by --salvage: the head/tail edge of this block was corrupt and was dropped, so the block
+    # must NOT be glued to a neighbour as if that edge were a clean line boundary.
+    lost_head: bool = False
+    lost_tail: bool = False
 
     @property
     def structured(self) -> bool:
@@ -236,8 +240,101 @@ class Junction:
 class Discriminator:
     """Only blocks matching all three constraints (Regex, Attributes, Timestamp) are valid."""
 
+    def __init__(self, salvage: bool = False):
+        # salvage=False -> original strict whole-block rejection (frozen baseline behaviour)
+        self.salvage = salvage
+        self.salvage_stats = {'blocks': 0, 'lines': 0, 'dropped_segments': 0}
+
     # ---- single block ----------------------------------------------------------------
     def parse(self, data: bytes, offset: int) -> Optional[DataBlock]:
+        """Strict parse; with salvage=True a block rejected by the strict rule is retried line by line."""
+        blk = self.parse_strict(data, offset)
+        if blk is None and self.salvage:
+            blk = self.parse_salvage(data, offset)
+        return blk
+
+    def parse_salvage(self, data: bytes, offset: int) -> Optional[DataBlock]:
+        """Line-level salvage for a block that failed strict parsing.
+
+        Keeps every complete, valid json-file line and drops only the broken pieces. Edges (p_start /
+        p_end) are kept when they are individually valid, otherwise dropped and flagged lost_head /
+        lost_tail so the reassembler never treats them as clean line boundaries. The Attributes and
+        Timestamp constraints are still enforced on what is kept (a block that mixes two containers or
+        has decreasing time is still rejected), so salvage only relaxes the Regex constraint.
+        """
+        starts = []
+        pos = data.find(HEADER)
+        while pos != -1:
+            starts.append(pos)
+            pos = data.find(HEADER, pos + 1)
+        if not starts:
+            return None
+
+        lines: list = []
+        obs: list = []
+        times: list = []
+        dropped = 0
+        p_end = b''
+        lost_tail = False
+        n = len(starts)
+        for i, s in enumerate(starts):
+            last = (i + 1 == n)
+            seg = data[s:] if last else data[s:starts[i + 1]]
+            m = LINE_RE.match(seg)
+            if m is not None:
+                lines.append(seg[:m.end()])
+                obs.append((m.group('attrs'),))
+                times.append(m.group('time'))
+                rem = seg[m.end():]
+                if rem:
+                    if last and len(rem) < len(HEADER) and HEADER.startswith(rem):
+                        p_end = rem                     # clean partial header of the next line
+                    else:
+                        dropped += 1                    # junk glued after a complete line
+                        if last:
+                            lost_tail = True
+            elif last and HEAD_RE.fullmatch(seg) is not None:
+                p_end = seg                             # valid head of a line continued elsewhere
+                o = _observe_attrs(seg)
+                if o:
+                    obs.append(o)
+            else:
+                dropped += 1                            # broken / seam-split line: discard it only
+                if last:
+                    lost_tail = True
+        if not lines and not p_end:
+            return None
+
+        p_start = data[:starts[0]]
+        lost_head = False
+        if p_start:
+            if TAIL_RE.fullmatch(p_start) is None:
+                p_start, lost_head = b'', True
+            else:
+                o = _observe_attrs(p_start)
+                if o:
+                    obs.append(o)
+                t = tail_time(p_start)
+                if t:
+                    times.insert(0, t)
+
+        vals = {o[0] for o in obs}
+        if len(vals) > 1:
+            return None                                 # Attributes constraint
+        keys = [ts_key(t) for t in times]
+        if any(keys[i] > keys[i + 1] for i in range(len(keys) - 1)):
+            return None                                 # Timestamp constraint
+        attrs_known = bool(obs)
+        self.salvage_stats['blocks'] += 1
+        self.salvage_stats['lines'] += len(lines)
+        self.salvage_stats['dropped_segments'] += dropped
+        return DataBlock(
+            offset=offset, data=data, kind='structured', lines=lines, p_start=p_start, p_end=p_end,
+            attrs=next(iter(vals)) if attrs_known else None, attrs_known=attrs_known,
+            t_first=times[0] if times else None, t_last=times[-1] if times else None,
+            spans=[(offset, len(data))], lost_head=lost_head, lost_tail=lost_tail)
+
+    def parse_strict(self, data: bytes, offset: int) -> Optional[DataBlock]:
         """Return a structured DataBlock, or None if `data` does not follow the json-file format."""
         if HEADER not in data and b'}\n' not in data:
             return None
@@ -363,6 +460,8 @@ class Discriminator:
         else:
             if b.p_start or b.kind == 'unstructured':
                 return None
+            if a.lost_tail or b.lost_head:              # salvaged block: that edge is not a clean boundary
+                return None
             return Junction('boundary', b'', 0, None,
                             a.attrs if a.attrs_known else b.attrs, a.attrs_known or b.attrs_known)
         # attrs consistency with the junction observation
@@ -386,12 +485,16 @@ class Discriminator:
         if jn.kind == 'line':
             lines = a.lines + [jn.j] + b.lines
             p_start, p_end = a.p_start, b.p_end
+            lost_head, lost_tail = a.lost_head, b.lost_tail
         elif jn.kind == 'head':
             lines, p_start, p_end = list(a.lines), a.p_start, jn.j
+            lost_head, lost_tail = a.lost_head, False
         elif jn.kind == 'tail':
             lines, p_start, p_end = list(b.lines), jn.j, b.p_end
+            lost_head, lost_tail = False, b.lost_tail
         else:
             lines, p_start, p_end = a.lines + b.lines, a.p_start, b.p_end
+            lost_head, lost_tail = a.lost_head, b.lost_tail
         t_first = a.t_first or jn.jtime or b.first_line_time
         if b.lines:
             t_last = b.t_last
@@ -400,7 +503,7 @@ class Discriminator:
         return DataBlock(
             offset=a.offset, data=a.data + b.data, kind='structured', lines=lines, p_start=p_start, p_end=p_end,
             attrs=jn.attrs, attrs_known=jn.attrs_known, t_first=t_first, t_last=t_last,
-            spans=a.spans + b.spans)
+            spans=a.spans + b.spans, lost_head=lost_head, lost_tail=lost_tail)
 
     def merge(self, a: DataBlock, b: DataBlock) -> Optional[DataBlock]:
         jn = self.check(a, b)
@@ -423,10 +526,11 @@ class ScanResult:
         return self.list1 + self.list2 + self.list3
 
 
-def scan_image(path: str, step_size: int = 512, disc: Optional[Discriminator] = None) -> ScanResult:
+def scan_image(path: str, step_size: int = 512, disc: Optional[Discriminator] = None,
+               salvage: bool = False) -> ScanResult:
     if step_size not in (512, 1024, 2048, 4096):
         raise ValueError("step_size must be 512, 1024, 2048 or 4096")
-    disc = disc or Discriminator()
+    disc = disc or Discriminator(salvage=salvage)
     t0 = time.perf_counter()
     size = os.path.getsize(path)
     nblocks = (size + step_size - 1) // step_size
@@ -487,6 +591,10 @@ def scan_image(path: str, step_size: int = 512, disc: Optional[Discriminator] = 
         'image_bytes': size, 'step_size': step_size, 'total_blocks': nblocks, 'zero_blocks': zero_blocks,
         'list1': len(list1), 'list2': len(list2), 'list3': len(list3),
         'complete_lines_seen': sum(len(b.lines) for b in s_blocks),
+        'salvage': disc.salvage,
+        'salvaged_blocks': disc.salvage_stats['blocks'],
+        'salvaged_lines': disc.salvage_stats['lines'],
+        'salvage_dropped_segments': disc.salvage_stats['dropped_segments'],
         'seconds': time.perf_counter() - t0,
     }
     return ScanResult(list1, list2, list3, step_size, size, stats)

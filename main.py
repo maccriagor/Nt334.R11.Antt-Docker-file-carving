@@ -26,6 +26,9 @@ def main(argv=None) -> int:
                     help='scanning step size in bytes (default 512)')
     ap.add_argument('--mode', choices=('baseline', 'fast'), default='fast',
                     help='execution mode: baseline (original paper) or fast (C kernel + pruned reassembly)')
+    ap.add_argument('--salvage', action='store_true',
+                    help='line-level salvage: keep the valid lines of a block that fails strict parsing '
+                         '(default off = strict whole-block rejection, identical to the frozen baseline)')
     ap.add_argument('--output', default='output', help='directory for the recovered log')
     ap.add_argument('--ground-truth', default=None, help='ground_truth.log, enables the evaluation')
     ap.add_argument('--tau', type=float, nargs=4, metavar=('T1', 'T2', 'T3', 'T4'), default=list(reassembler.TAU),
@@ -47,12 +50,16 @@ def main(argv=None) -> int:
     t_all = time.perf_counter()
 
     # 1. scanner
-    print(f"[1/4] Scanning {args.image} (step {args.step_size} B, mode={args.mode}) ...")
-    scan = scanner.scan_image(args.image, args.step_size)
+    print(f"[1/4] Scanning {args.image} (step {args.step_size} B, mode={args.mode}, "
+          f"{'salvage' if args.salvage else 'strict'}) ...")
+    scan = scanner.scan_image(args.image, args.step_size, salvage=args.salvage)
     timings['scanner'] = scan.stats['seconds']
     s = scan.stats
     print(f"      blocks={s['total_blocks']} (zero={s['zero_blocks']})  List_1={s['list1']}  "
           f"List_2={s['list2']}  List_3={s['list3']}  complete lines={s['complete_lines_seen']}")
+    if args.salvage:
+        print(f"      salvage: {s['salvaged_blocks']} blocks rescued, {s['salvaged_lines']} lines kept, "
+              f"{s['salvage_dropped_segments']} broken segments dropped")
 
     # 2. indexer
     print("[2/4] Building content statistics and index structures ...")
@@ -98,7 +105,7 @@ def main(argv=None) -> int:
         print(f"  phase {ph.phase}: tau={ph.tau:<4} rounds={ph.rounds:<3} merges={ph.merges:<6} "
               f"SOC computations={ph.soc_computations:<8} blocks {ph.blocks_in} -> {ph.blocks_out}")
 
-    report = {'mode': args.mode, 'scan': scan.stats, 'timings': timings,
+    report = {'mode': args.mode, 'salvage': args.salvage, 'step_size': args.step_size, 'scan': scan.stats, 'timings': timings,
               'phases': [vars(p) for p in result.phases],
               'evaluation': None if res is None else {'TP': res.tp, 'FP': res.fp, 'FN': res.fn,
                                                       'PR': res.pr, 'RR': res.rr}}
